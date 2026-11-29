@@ -25,8 +25,10 @@ class ProofreadQueueTest(unittest.TestCase):
         manifest = json.loads((ROOT / "content/story_source_index_map.json").read_text())
         with zipfile.ZipFile(ROOT / manifest["archive_path"]) as z:
             cls.old = json.loads(z.read("snapshot/app/src/main/assets/builtin/content.json"))["entries"]
-        rows = re.findall(r"^\| (\d{2}-\d{4}|\d{4})(?=\s)", (ROOT / "STORY_PROOFREAD_PROGRESS.md").read_text(), re.M)
-        cls.approved = {"sentence-bank-long_family_finance_services_" + (s if "-" in s else "01-" + s) for s in rows}
+        rows = re.findall(r"^\| (sentence-bank-long_[a-z_]+_\d{2}-\d{4}|\d{2}-\d{4}|\d{4})(?=\s)", (ROOT / "STORY_PROOFREAD_PROGRESS.md").read_text(), re.M)
+        cls.approved = {s if s.startswith("sentence-bank-long_") else
+                        "sentence-bank-long_family_finance_services_" + (s if "-" in s else "01-" + s)
+                        for s in rows}
 
     def setUp(self):
         self.db = sqlite3.connect(":memory:")

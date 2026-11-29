@@ -16,8 +16,11 @@ def approved_story_ids(root: Path) -> set[str]:
     tally = re.search(r"当前轮次：([\d,]+)/2,000 已终校", ledger)
     if not tally:
         raise ValueError("Missing proofread ledger tally")
-    rows = re.findall(r"^\| (\d{2}-\d{4}|\d{4})(?=\s)", ledger, re.MULTILINE)
-    ids = {"sentence-bank-long_family_finance_services_" +
+    # Historical family-topic rows are abbreviated; subsequent topics use the
+    # complete stable ID so that identical numeric suffixes never collide.
+    rows = re.findall(r"^\| (sentence-bank-long_[a-z_]+_\d{2}-\d{4}|\d{2}-\d{4}|\d{4})(?=\s)", ledger, re.MULTILINE)
+    ids = {short if short.startswith("sentence-bank-long_") else
+           "sentence-bank-long_family_finance_services_" +
            (short if "-" in short else "01-" + short) for short in rows}
     if len(ids) != len(rows) or len(ids) != int(tally[1].replace(",", "")):
         raise ValueError("Proofread ledger contains duplicate/missing accepted IDs")
