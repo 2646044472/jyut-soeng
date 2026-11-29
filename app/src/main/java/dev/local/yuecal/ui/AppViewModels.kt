@@ -475,7 +475,11 @@ class ProfileViewModel @Inject constructor(
         viewModelScope.launch {
             runCatching { repository.importFromGitHub() }
                 .onSuccess { result ->
-                    message.value = "已从 GitHub 导入 ${result.importedCount} 条内容，版本 ${result.version}。"
+                    message.value = if (result.importedCount == 0) {
+                        "已经是当前内容，未改动学习记录。"
+                    } else {
+                        "已从 GitHub 导入 ${result.importedCount} 条内容，版本 ${result.version}。"
+                    }
                 }
                 .onFailure { throwable ->
                     message.value = "GitHub 更新失败：${throwable.message ?: "仓库内容暂不可用"}"

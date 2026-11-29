@@ -35,6 +35,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.roundToInt
 import kotlin.random.Random
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -211,22 +212,30 @@ class CalibratorRepository @Inject constructor(
     private var checkedSeedVersion: String? = null
 
     suspend fun ensureBuiltinImported(force: Boolean = false): ImportResult = withContext(ioDispatcher) {
-        seedLock.withLock {
-            if (!force) checkedSeedVersion?.let { version ->
-                return@withLock ImportResult(sourceLabel = "builtin", version = version, importedCount = 0)
-            }
-            val bundleText = context.assets.open("builtin/content.json").bufferedReader().use { it.readText() }
-            val bundle = decodeBundle(bundleText)
-            val result = if (!force && settingsStore.snapshot().builtInSeedVersion == bundle.version) {
-                ImportResult(sourceLabel = "builtin", version = bundle.version, importedCount = 0)
-            } else {
-                val imported = syncManagedBundle(bundle = bundle, defaultSource = "builtin")
-                settingsStore.setBuiltInSeedVersion(bundle.version)
-                imported
-            }
-            checkedSeedVersion = bundle.version
-            result
+        seedLock.withLock { importBuiltinLocked(force) }
+    }
+
+    private fun readBundledContent(): ContentBundle =
+        context.assets.open("builtin/content.json").bufferedReader().use { decodeBundle(it.readText()) }
+
+    // Caller holds seedLock so first-launch seeding and GitHub refresh cannot interleave.
+    private suspend fun importBuiltinLocked(
+        force: Boolean,
+        verifiedBundle: ContentBundle? = null,
+    ): ImportResult {
+        if (!force) checkedSeedVersion?.let { version ->
+            return ImportResult(sourceLabel = "builtin", version = version, importedCount = 0)
         }
+        val bundle = verifiedBundle ?: readBundledContent()
+        val result = if (!force && settingsStore.snapshot().builtInSeedVersion == bundle.version) {
+            ImportResult(sourceLabel = "builtin", version = bundle.version, importedCount = 0)
+        } else {
+            val imported = syncManagedBundle(bundle = bundle, defaultSource = "builtin")
+            settingsStore.setBuiltInSeedVersion(bundle.version)
+            imported
+        }
+        checkedSeedVersion = bundle.version
+        return result
     }
 
     suspend fun importFromUri(uri: Uri): ImportResult = withContext(ioDispatcher) {
@@ -247,11 +256,15 @@ class CalibratorRepository @Inject constructor(
     }
 
     suspend fun importFromGitHub(): ImportResult = withContext(ioDispatcher) {
-        runCatching { importFromGitHubPack() }
-            .getOrElse { packError ->
-                val wrapped = IOException("GitHub 内容包暂不可用", packError)
-                throw wrapped
-            }
+        try {
+            importFromGitHubPack()
+        } catch (keep: RemotePackGuard.Rejected) {
+            throw keep
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (packError: Exception) {
+            throw IOException("GitHub 内容包暂不可用", packError)
+        }
     }
 
     suspend fun fetchLatestAppRelease(): AppReleaseInfo = withContext(ioDispatcher) {
@@ -287,19 +300,34 @@ class CalibratorRepository @Inject constructor(
     }
 
     private suspend fun importFromGitHubPack(): ImportResult {
-        val localRoot = downloadGitHubPack()
-        val bundleFile = File(localRoot, "content.json")
-        if (!bundleFile.exists()) {
-            error("GitHub 内容包缺少 content.json")
+        val stage = File(context.cacheDir, "github-content-stage-${UUID.randomUUID()}")
+        try {
+            val extractedRoot = downloadGitHubPack(stage)
+            // Require a real manifest here. The legacy local JSON-array path synthesizes a timestamp.
+            val manifest = File(extractedRoot, "content.json").readText()
+            val bundle = json.decodeFromString(ContentBundle.serializer(), manifest)
+            return seedLock.withLock {
+                val builtin = readBundledContent()
+                RemotePackGuard.check(
+                    builtin.generatedAt, builtin.entries, bundle.generatedAt, bundle.entries,
+                    java.util.function.Function<ContentEntryAsset, String> { it.id },
+                )
+
+                // Validate/populate the new audio without replacing files the database references.
+                val remoteAudio = prepareGitHubAudio(bundle, extractedRoot)
+                val seedResult = importBuiltinLocked(force = false, verifiedBundle = builtin)
+                if (bundle.entries == builtin.entries && remoteAudio.isEmpty()) {
+                    return@withLock seedResult.copy(sourceLabel = "github", version = bundle.version)
+                }
+                syncManagedBundle(
+                    bundle = bundle,
+                    defaultSource = "github",
+                    audioResolver = { asset -> asset.audioAsset?.let(remoteAudio::get) },
+                )
+            }
+        } finally {
+            stage.deleteRecursively()
         }
-        val bundle = decodeBundle(bundleFile.readText())
-        return syncManagedBundle(
-            bundle = bundle,
-            defaultSource = "github",
-            audioResolver = { asset ->
-                resolveImportedAudio(asset.audioAsset, localRoot)
-            },
-        )
     }
 
     suspend fun buildSession(
@@ -631,25 +659,45 @@ class CalibratorRepository @Inject constructor(
         }
     }
 
-    private fun downloadGitHubPack(): File {
-        val localRoot = File(context.filesDir, "github-content")
-        val tempRoot = File(context.cacheDir, "github-content-download")
-        resetDirectory(tempRoot)
-        val zipFile = File(tempRoot, "content.zip")
+    private fun downloadGitHubPack(stage: File): File {
+        val zipFile = File(stage, "content.zip")
+        val target = File(stage, "extracted")
         downloadToFile(
             url = GitHubSources.CONTENT_PACK_URL,
             target = zipFile,
             accept = "application/octet-stream",
         )
-        unzip(zipFile = zipFile, targetDir = tempRoot)
-        val extractedRoot = tempRoot.walkTopDown()
-            .firstOrNull { it.isFile && it.name == "content.json" }
-            ?.parentFile
-            ?: error("GitHub 内容包缺少 content.json")
-        resetDirectory(localRoot)
-        extractedRoot.copyRecursively(localRoot, overwrite = true)
-        tempRoot.deleteRecursively()
-        return localRoot
+        unzip(zipFile = zipFile, targetDir = target)
+        val manifests = target.walkTopDown().filter { it.isFile && it.name == "content.json" }.toList()
+        return manifests.singleOrNull()?.parentFile
+            ?: error("GitHub 内容包须包含唯一的 content.json")
+    }
+
+    private fun prepareGitHubAudio(bundle: ContentBundle, extractedRoot: File): Map<String, String> {
+        val sourceRoot = extractedRoot.canonicalFile.toPath()
+        val audioToCopy = bundle.entries.mapNotNull { it.audioAsset }.distinct().mapNotNull { relative ->
+            require(relative.isNotBlank() && !File(relative).isAbsolute)
+            val source = File(extractedRoot, relative).canonicalFile
+            require(source.toPath().startsWith(sourceRoot) && source.toPath() != sourceRoot)
+            if (packagedAssetExists(relative)) null else {
+                require(source.isFile) { "GitHub 内容包缺少指定音频" }
+                relative to source
+            }
+        }
+        if (audioToCopy.isEmpty()) return emptyMap()
+        val newRoot = File(context.filesDir, "github-content-packs/${UUID.randomUUID()}")
+        try {
+            return audioToCopy.associate { (relative, source) ->
+                // This canonical relative path cannot escape the new immutable pack directory.
+                val target = File(newRoot, sourceRoot.relativize(source.toPath()).toString())
+                source.copyTo(target, overwrite = false)
+                relative to target.absolutePath
+            }
+        } catch (failure: Exception) {
+            // The DB cannot reference this new directory yet.
+            newRoot.deleteRecursively()
+            throw failure
+        }
     }
 
     private fun decodeBundle(text: String): ContentBundle {
@@ -791,15 +839,6 @@ class CalibratorRepository @Inject constructor(
             directory.deleteRecursively()
         }
         directory.mkdirs()
-    }
-
-    private fun resolveImportedAudio(relativePath: String?, localRoot: File): String? {
-        relativePath ?: return null
-        if (packagedAssetExists(relativePath)) {
-            return relativePath
-        }
-        val downloadedFile = File(localRoot, relativePath)
-        return downloadedFile.takeIf(File::exists)?.absolutePath
     }
 
     private fun packagedAssetExists(path: String): Boolean = runCatching {
